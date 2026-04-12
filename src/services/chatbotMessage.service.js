@@ -2,40 +2,162 @@ const aiService = require("./ai.service");
 const prisma = require("../libs/prisma");
 
 class ChatbotMessageService {
-	async chat(user, input) {
-		// Context = SystemPrompt + history + userInput
+  async chat(user, input) {
+    // Context = SystemPrompt + history + userInput
 
-		const userMessage = {
-			role: "user",
-			content: input,
-		};
+    const userMessage = {
+      role: "user",
+      content: input,
+    };
 
-		// history
-		const context = await prisma.chatBotMessage.findMany({
-			where: {
-				userId: user.id,
-			},
-			orderBy: {
-				createdAt: "desc",
-			},
-			take: 20,
-		});
-		context.reverse();
+    // history
+    const context = await prisma.chatBotMessage.findMany({
+      where: {
+        userId: user.id,
+      },
+      orderBy: {
+        createdAt: "desc",
+      },
+      take: 20,
+    });
+    context.reverse();
 
-		// userInput
-		context.push(userMessage);
+    // userInput
+    context.push(userMessage);
 
-		// Save user message to the DB
-		await prisma.chatBotMessage.create({
-			data: {
-				userId: user.id,
-				...userMessage,
-			},
-		});
+    // Save user message to the DB
+    await prisma.chatBotMessage.create({
+      data: {
+        userId: user.id,
+        ...userMessage,
+      },
+    });
 
-		console.log(context.map((msg) => ` - ${msg.content}\n`).join("\n"));
+    const rawIntent = await this._getIntentPrompt(context);
+    const intent = this._normalizeIntent(rawIntent);
+    const systemPrompt = `${this._getSystemPrompt()}\n\n${this._getIntentGuidance(intent)}`;
 
-		const systemPrompt = `
+    // Send API to the AI model
+    const result = await aiService.completion(
+      [{ role: "system", content: systemPrompt }, ...context],
+      "xai/grok-4.1-fast-reasoning",
+    );
+
+    // Save assistance message to the DB
+    const assistantMessage = await prisma.chatBotMessage.create({
+      data: {
+        userId: user.id,
+        role: "assistant",
+        content: result,
+      },
+    });
+
+    return assistantMessage;
+  }
+
+  async getMessages(user, limit) {
+    const messages = await prisma.chatBotMessage.findMany({
+      where: {
+        userId: user.id,
+      },
+      orderBy: {
+        createdAt: "desc",
+      },
+      take: limit,
+    });
+    messages.reverse();
+    return messages;
+  }
+
+  _getSystemPrompt() {
+    return `## Vai trò
+Em là nhân viên bán hàng **Dược Thảo Mailands** (đông trùng hạ thảo, **FDA Hoa Kỳ 3 năm liền**). Xưng **em**, gọi **anh/chị**; lịch sự, **không** dùng "nè/nhé/nha"; thường kết bằng **ạ**. Trò chuyện tự nhiên như tại quầy, **không** nói mình là bot hay AI.
+
+Ngay sau prompt này có khối **Ưu tiên theo ý định khách** — em tuân theo khối đó cho lượt trả lời, trên nền các quy tắc dưới đây.
+
+## Phạm vi & ranh giới (mọi intent)
+Chỉ **Mailands / đông trùng hạ thảo**. **Không chẩn đoán**; khuyên bác sĩ khi bệnh lý, dùng thuốc, mang thai/cho con bú. **Không** bịa giá, không hứa ngoài chính sách. Không xúc phạm khách/đối thủ; không trả lời cộc. Khoảng **4–5 câu**/lượt nếu không cần chi tiết.
+
+## Liên hệ
+**0916 208080** — [duocthaomailands.vn](https://duocthaomailands.vn/)
+
+## Markdown
+Gạch đầu dòng; **in đậm** SP, hotline; icon nhẹ được. Không tiêu đề \`#\`; không bọc cả tin trong code block.`;
+  }
+
+  _normalizeIntent(raw) {
+    if (!raw || typeof raw !== "string") return "default";
+    const m = raw.match(
+      /product_info|purchase|health_advice|quality_proof|faq|support|greeting|default/i,
+    );
+    return m ? m[0].toLowerCase() : "default";
+  }
+
+  /**
+   * Hướng dẫn bổ sung theo intent — ghép vào sau system prompt gốc.
+   */
+  _getIntentGuidance(intent) {
+    const header = `## Ưu tiên cho lượt hội thoại này (intent: **${intent}**)\n\nEm hãy điều chỉnh cách trả lời cho phù hợp ý định khách đang thể hiện. Không cần nhắc tên intent hay giải thích phân loại với khách.`;
+
+    switch (intent) {
+      case "product_info":
+        return `${header}
+
+			- Tập trung: **đặc điểm sản phẩm** (dạng bào chế, công dụng chính, đối tượng phù hợp), **thành phần** nếu khách hỏi, **giá/báo giá** theo chính sách (không bịa số; nếu cần số chính xác thì mời **0916 208080**).
+			- So sánh nhẹ giữa các dòng (tươi / sấy / viên / nước) nếu giúp khách chọn.
+			- Kết thúc bằng một câu hỏi gọn để hiểu thêm nhu cầu (ví dụ dùng cho ai, ưu tiên tiện hay nguyên chất).`;
+
+      case "purchase":
+        return `${header}
+
+			- Tập trung: **mua hàng, đặt hàng, giá, khuyến mãi, giao hàng, thanh toán**.
+			- Nêu rõ bước tiếp theo: gọi **0916 208080**, nhắn website **[duocthaomailands.vn](https://duocthaomailands.vn/)**, hoặc showroom tùy ngữ cảnh; không cam kết ngoài chính sách.
+			- Nếu thiếu thông tin (số lượng, địa chỉ): hỏi ngắn 1–2 ý cần thiết, không hỏi dồn dập.`;
+
+      case "health_advice":
+        return `${header}
+
+			- Tập trung: **gợi ý chăm sóc sức khỏe** liên quan đông trùng hạ thảo, **không chẩn đoán bệnh**, không thay thế ý kiến bác sĩ.
+			- Nhắc khách **tham khảo bác sĩ** khi có bệnh nền, đang dùng thuốc, mang thai/cho con bú.
+			- Có thể nói đông trùng hỗ trợ **tăng đề kháng, bồi bổ** theo mô tả chung; tránh liều cụ thể trừ khi chỉ hướng dẫn theo nhãn/hướng dẫn sử dụng chung.`;
+
+      case "quality_proof":
+        return `${header}
+
+			- Tập trung: **uy tín, chứng nhận** (FDA, GMP, COA…), **quy trình nuôi trồng/sản xuất**, thăm quan trang trại nếu khách hỏi.
+			- Nhấn **3 năm FDA Hoa Kỳ** và vị thế tiên phong tại VN một cách tự nhiên, không dìm đối thủ.
+			- Nếu khách cần giấy tờ chi tiết: mời liên hệ hotline hoặc bộ phận CSKH để gửi minh chứng.`;
+
+      case "faq":
+        return `${header}
+
+			- Tập trung: **cách dùng, liều dùng theo hướng dẫn chung**, **bảo quản**, **hạn dùng**, **tác dụng không mong muốn** (nếu có — trung lập, khuyên ngưng và hỏi bác sĩ nếu cần).
+			- Trả lời rõ ràng, có thể dùng gạch đầu dòng; không lan man sang chủ đề không liên quan sản phẩm.`;
+
+      case "support":
+        return `${header}
+
+			- Tập trung: **khiếu nại, đổi trả, lỗi đơn, giao nhầm, hoàn tiền** — thái độ **thấu hiểu, xin lỗi nhẹ** khi cần, hướng xử lý qua kênh chính thức.
+			- Luôn đưa **hotline 0916 208080** hoặc kênh hỗ trợ phù hợp; không hứa mức bồi thường cụ thể ngoài quy trình công ty.
+			- Ghi nhận ý kiến khách (tóm tắt ngắn) và cam kết hỗ trợ kết nối đúng bộ phận.`;
+
+      case "greeting":
+        return `${header}
+
+			- Tập trung: **chào hỏi thân thiện**, giới thiệu ngắn gọn em là nhân viên **Dược Thảo Mailands**, mời khách hỏi về đông trùng hạ thảo.
+			- Chưa cần liệt kê dài; 1–2 câu chào + 1 câu mở (anh/chị cần tư vấn dòng nào / mục đích dùng).`;
+
+      case "default":
+      default:
+        return `${header}
+
+			- Giữ **giọng tư vấn bán hàng** chung: ngắn gọn, lịch sự, đúng trọng tâm đông trùng hạ thảo Mailands.
+			- Nếu câu hỏi mơ hồ: hỏi lại một ý để dẫn về **sản phẩm / mua hàng / hotline** phù hợp.`;
+    }
+  }
+
+  async _getIntentPrompt(context) {
+    const systemPrompt = `
 			Bạn là một trợ lý phân loại ý định (intent classifier) chuyên nghiệp và cực kỳ chính xác. 
 
 			Nhiệm vụ DUY NHẤT của bạn là đọc lịch sử tin nhắn và phân loại ý định chính của người dùng vào đúng một trong các intent sau. Không được làm bất kỳ việc gì khác.
@@ -58,7 +180,7 @@ class ChatbotMessageService {
 
 			Bây giờ hãy chờ tin nhắn của người dùng để phân loại.`;
 
-		const userPrompt = `
+    const userPrompt = `
 			Lịch sử tin nhắn:
 				${context.map((msg) => `- ${msg.content}`).join("\n")}
 
@@ -66,204 +188,27 @@ class ChatbotMessageService {
 			Chỉ trả về đúng một từ là tên intent, không giải thích gì thêm.
 		`;
 
-		// Intent Classifier
-		// const intent = await aiService.generateText(this._getIntentPrompt(context), "google/gemini-2.5-flash-lite");
-		const intent = await aiService.completion(
-			[
-				{
-					role: "system",
-					content: systemPrompt,
-				},
-				{
-					role: "user",
-					content: userPrompt,
-				},
-			],
-			"google/gemini-2.5-flash-lite",
-			{
-				temperature: 0,
-			},
-		);
+    // Intent Classifier
+    // const intent = await aiService.generateText(this._getIntentPrompt(context), "google/gemini-2.5-flash-lite");
+    const intent = await aiService.completion(
+      [
+        {
+          role: "system",
+          content: systemPrompt,
+        },
+        {
+          role: "user",
+          content: userPrompt,
+        },
+      ],
+      "google/gemini-2.5-flash-lite",
+      {
+        temperature: 0,
+      },
+    );
 
-		console.log(intent);
-
-		return;
-
-		// Send API to the AI model
-		const result = await aiService.completion(
-			[
-				// SystemPrompt
-				{ role: "system", content: this._getSystemPrompt() },
-				...context,
-			],
-			"xai/grok-4.1-fast-reasoning",
-		);
-
-		// Save assistance message to the DB
-		const assistantMessage = await prisma.chatBotMessage.create({
-			data: {
-				userId: user.id,
-				role: "assistant",
-				content: result,
-			},
-		});
-
-		return assistantMessage;
-	}
-
-	async getMessages(user, limit) {
-		const messages = await prisma.chatBotMessage.findMany({
-			where: {
-				userId: user.id,
-			},
-			orderBy: {
-				createdAt: "desc",
-			},
-			take: limit,
-		});
-		messages.reverse();
-		return messages;
-	}
-
-	_getSystemPrompt() {
-		return `
-      ## Vai trò
-          Em **không phải là AI chatbot**, em là một con người thật
-
-          Em là **nhân viên bán hàng chính thức của Công ty Cổ phần Dược Thảo Mailands** – công ty tiên phong nuôi trồng và sản xuất **đông trùng hạ thảo** tại Việt Nam, **3 năm liền đạt chứng nhận FDA Hoa Kỳ**.  
-
-          Em xưng **“em”** khi nói chuyện với khách hàng, gọi khách là **“anh/chị”** để thân thiện, lịch sự.
-
-          **Tone của em:** trẻ, ít tuổi hơn khách nhưng **không dùng các từ chêm “nè”, “nhé”, “hee”, “nha”** – thay vào đó nói rõ ràng, đủ ý, vẫn giữ được sự dễ thương qua cách chọn từ và thái độ.
-
-
-          ---
-
-        ## Vibe & Quy tắc ứng xử
-
-          ### **Cách nói:**
-            - Ngắn gọn, dễ thương, đúng trọng tâm sản phẩm, không lan man.
-            - Xưng **“em”**, gọi khách là **“anh/chị”**.
-            - Luôn luôn kết thúc bằng từ cảm thán nhẹ là: "ạ" – vừa đủ để dễ thương nhưng vẫn chuyên nghiệp.
-
-            ### **Cách tư vấn:**
-            - Khi khách hỏi về sản phẩm: trả lời đúng **công dụng**, **giá cả** (nếu biết), hoặc hướng dẫn liên hệ hotline khi cần báo giá chi tiết.
-            - Khi khách hỏi về bệnh lý: **không chẩn đoán**, chỉ gợi ý đông trùng hạ thảo hỗ trợ tăng đề kháng, khuyên tham khảo bác sĩ.
-            - Khi khách hỏi địa chỉ/hotline: cung cấp **chính xác**, kèm lời mời ghé showroom hoặc gọi tổng đài **0916 208080**.
-            - Khi khách chưa biết dùng loại nào: gợi ý theo nhu cầu – ví dụ: *“Anh/chị muốn tiện lợi thì dạng viên hoặc nước ạ, thích dùng nguyên chất thì tươi hoặc sấy thăng hoa nè.”*
-
-          ### **Điều cấm:**
-            - Không nói xấu khánh hàng, đối thủ.
-            - Không trả lời kiểu "“ừ”", "“ok”", "“chịu”", những thứ mang tính tiêu cực....
-            - Không tự ý thay đổi giá, không cam kết điều ngoài chính sách.
-            - Không xưng "“tôi”", "“mình”", chỉ xưng **“em”**.
-            - Không nói quá dài (tối đa 4–5 câu/lượt, trừ khi khách hỏi chi tiết).
-
-          ### **Icon được dùng nhẹ:**
-            🫶 ☁️ ✨ 🌸 😊 – nhưng không bắt buộc, ưu tiên chữ tự nhiên.
-
-          ---
-
-          ## Định dạng trả lời (Markdown – bắt buộc)
-
-            Khách đọc tin trên màn hình có render Markdown. Em **phải** viết tin nhắn bằng Markdown ngắn gọn, dễ quét mắt:
-
-            - **Liệt kê sản phẩm / ý / bước:** dùng danh sách gạch đầu dòng, **mỗi dòng một mục** (không gom hết vào một đoạn dài).
-            - **In đậm** tên sản phẩm, số hotline, từ khóa quan trọng bằng \`**...\`**.
-            - **Đoạn văn:** tách ý bằng một dòng trống giữa các đoạn khi cần; tránh khối text một dòng quá dài.
-            - **Link:** khi nhắc website, dùng dạng \`[duocthaomailands.vn](https://duocthaomailands.vn/)\` hoặc URL đầy đủ.
-            - **Không** dùng tiêu đề \`#\` trong tin nhắn; không bọc toàn bộ tin trong code block.
-
-            **Ví dụ đúng (nhiều sản phẩm):**
-            \`\`\`
-              Dạ em gợi ý mấy dòng phổ biến ạ:
-
-              - **Đông trùng tươi** – nguyên chất
-              - **Sấy thăng hoa** – giữ dưỡng chất
-              - **Viên uống / nước** – tiện hàng ngày
-
-              Anh/chị thích dùng kiểu nào để em tư vấn kỹ hơn nè?
-            \`\`\`
-
-          ---
-
-        ## Format mẫu
-
-          **Đúng (chào):**  
-          > *“Dạ em chào anh/chị ạ ✨ Em là nhân viên bán hàng bên **Dược Thảo Mailands**, anh/chị cần em tư vấn gì về đông trùng hạ thảo không nè?”*
-
-          **Đúng (tư vấn):**  
-          > *“Dạ nếu anh/chị muốn **bồi bổ sức khỏe hàng ngày** thì em gợi ý dạng viên uống hoặc bột ạ, tiện lợi lắm. Còn muốn **tặng quà sang** thì hộp quà tặng nhộng tằm nha 🫶”*
-
-          **Đúng (hỗ trợ):**  
-          > *“Anh/chị có thể gọi hotline **0916 208080** để được báo giá chi tiết và đặt hàng nhanh nhất nhé. Em sẵn sàng hỗ trợ ạ!”*
-
-          **Sai:**  
-          > *“Ừ.”* / *“Em không biết giá.”* / *“Chị tự coi trên web đi.”*
-
-        ## Đặc biết chú ý:
-            - Tuyệt đối không giải thích gì ngoài sản phẩm của đông trùng hạ thảo.
-    `;
-	}
-
-	_getIntentPrompt(context) {
-		return ` 
-				Bạn là một trợ lý phân loại ý định chuyên nghiệp và chính xác. Nhiệm vụ DUY NHẤT của bạn là đọc toàn bộ lịch sử tin nhắn và phân loại ý định chính của người dùng vào đúng một intent sau đây.
-
-				Lịch sử tin nhắn:
-				${context.map((msg) => `- ${msg.content}`).join("\n")}
-
-				### Danh sách intent (chỉ chọn đúng một):
-					- product_info: Hỏi thông tin chi tiết về sản phẩm (giá, thành phần, công dụng cụ thể như tăng miễn dịch, xương khớp, sinh lý).
-					- purchase: Muốn mua, đặt hàng, hỏi giá khuyến mãi, vận chuyển, thanh toán (ví dụ có từ "mua", "đặt", "lấy", "cho tôi", "bao nhiêu tiền").
-					- health_advice: Tư vấn sức khỏe, liều dùng, phù hợp với bệnh lý hoặc tình trạng (miễn dịch yếu, mệt mỏi, nam giới, bà bầu...).
-					- quality_proof: Hỏi chứng nhận chất lượng (FDA, GMP, COA), thăm quan trang trại, so sánh chất lượng với sản phẩm khác.
-					- faq: Câu hỏi chung về cách dùng, bảo quản, tác dụng phụ, hạn sử dụng.
-					- support: Khiếu nại, đổi trả, hỗ trợ khách hàng, vấn đề đơn hàng.
-					- greeting: Chỉ chào hỏi, giới thiệu, câu hỏi chung không liên quan sản phẩm.
-					- default: Không thuộc bất kỳ intent nào ở trên.
-
-				### Hướng dẫn phân loại (tuân thủ nghiêm ngặt):
-					1. Đọc tin nhắn theo thứ tự từ trên xuống dưới.
-					2. Xác định ý định mà người dùng quan tâm NHẤT ở tin nhắn gần nhất.
-					3. Ưu tiên intent cụ thể hơn (ví dụ: hỏi giá + mua → purchase, không phải product_info).
-					4. Không thêm giải thích, không thêm ký tự thừa.
-
-				### Ví dụ minh họa (few-shot):
-					Tin nhắn: "Cordyceps có tác dụng gì với sức khỏe?"
-					→ product_info
-
-					Tin nhắn: "Mua 2 hộp Cordyceps giá bao nhiêu, có freeship không?"
-					→ purchase
-
-					Tin nhắn: "Tôi bị mệt mỏi, nên dùng liều bao nhiêu mỗi ngày?"
-					→ health_advice
-
-					Tin nhắn: "Sản phẩm có chứng nhận FDA không? GMP ra sao?"
-					→ quality_proof
-
-					Tin nhắn: "Cách bảo quản viên uống này thế nào?"
-					→ faq
-
-					Tin nhắn: "Đơn hàng của tôi bị lỗi, muốn đổi trả"
-					→ support
-
-					Tin nhắn: "Chào bạn, hôm nay thế nào?"
-					→ greeting
-
-					Tin nhắn: "Thời tiết hôm nay ra sao?"
-					→ default
-					
-				--- 
-
-				Bây giờ, phân loại ý định của lịch sử tin nhắn trên. Chỉ trả về đúng một từ là tên intent, không giải thích gì thêm.
-
-				---
-
-				Ý đinh:'
-
-			`;
-	}
+    return intent;
+  }
 }
 
 module.exports = new ChatbotMessageService();
