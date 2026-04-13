@@ -21,6 +21,7 @@ model User {
     conversationUsers ConversationUser[]
     messagesSent      Message[]
     chatBotMessages   ChatBotMessage[]
+    agentMessages     AgentMessage[]
 
     @@map("users")
 }
@@ -72,4 +73,16 @@ model ChatBotMessage {
     user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
 
     @@map("chatbot_messages")
+}
+
+model AgentMessage {
+    id        String   @id @default(cuid())
+    role      String
+    thinking  Boolean  @default(false)
+    userId    String   @map("user_id")
+    content   String   @db.Text
+    createdAt DateTime @default(now()) @map("created_at")
+    user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+    @@map("agent_messages")
 }
